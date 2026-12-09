@@ -212,6 +212,8 @@ def revoke_vehicle(id_vehiculo):
     if id_vehiculo is None:
         return
     runtime.continuous.stop(id_vehiculo)
+    if runtime.continuous.modalities:
+        runtime.continuous.revoke_authority(id_vehiculo)
     runtime.demos.signal_cancel(id_vehiculo)
 
 
@@ -250,7 +252,9 @@ _DUMMY_HASH = "scrypt-v1$" + "00" * 16 + "$" + "00" * 32
 @router.get("/status")
 def status(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    return {"habilitada": platform_enabled()}
+    enabled = platform_enabled()
+    features = {"modalidades": True} if enabled and runtime.continuous.modalities else {}
+    return {"habilitada": enabled, **features}
 
 
 @router.post("/auth/login", response_model=SessionResponse)

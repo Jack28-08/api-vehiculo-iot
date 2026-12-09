@@ -224,7 +224,7 @@ class VehiculoService:
                 before_execute(command.codigo)
             return self._confirmar_movimiento(connection, vehicle, command, data.origen)
 
-    def ejecutar_transicion(self, id_vehiculo, codigo, nombres, before_execute):
+    def ejecutar_transicion(self, id_vehiculo, codigo, nombres, before_execute, *, origen="CONTROL-WEB"):
         with self.manager.transaction() as connection:
             vehicle = Vehiculo.desde_fila(self._vehiculo(connection, id_vehiculo, lock=True))
             vehicle.exigir_activo()
@@ -234,7 +234,7 @@ class VehiculoService:
                 raise ApplicationError(409, "La dirección no coincide con el catálogo del vehículo.", "direction_catalog")
             command = Comando.desde_fila(candidates[0])
             before_execute(connection)
-            confirmed = MovimientoIndividual(vehicle, command, "CONTROL-WEB").ejecutar(
+            confirmed = MovimientoIndividual(vehicle, command, origen).ejecutar(
                 self.repository, connection, consultar_historial=False,
             )
             return EstadoRespuesta.model_validate(confirmed.estado), confirmed.id_historial

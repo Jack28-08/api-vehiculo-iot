@@ -79,6 +79,9 @@ class ConnectionManager:
         for client in tuple(self.clients.get(event.id_vehiculo, ())):
             if client.closed:
                 continue
+            exhibition = getattr(client.websocket, "scope", {}).get("iot43_exhibition")
+            if exhibition and event.tipo != "detencion_logica" and event._exhibition_reservation != exhibition:
+                continue
             try:
                 client.queue.put_nowait(payload)
             except asyncio.QueueFull:
@@ -144,9 +147,15 @@ class ConnectionManager:
                         await self._terminate(client, 4403)
                         return
                 if scope.get("iot43_guest"):
-                    if payload["tipo"] not in {"estado_inicial", "movimiento_individual", "detencion_logica"}:
+                    physical = bool(scope.get("iot43_exhibition"))
+                    if payload["tipo"] not in {"estado_inicial", "movimiento_individual", "detencion_logica"} and (
+                            not physical or payload["tipo"] != "salida_dispositivo"):
                         continue
-                    payload = {**payload, "id_historial": None, "id_operacion": None}
+                    payload = {**payload, "id_historial": None}
+                    if not physical:
+                        payload["id_operacion"] = None
+                    elif payload["tipo"] == "detencion_logica":
+                        payload.update(id_comando=None, codigo=None, comando=None, conectado=None, id_ejecucion=None)
                 history_policy = scope.get("iot43_history_policy")
                 if history_policy is not None and not history_policy(payload["fecha_hora"]):
                     continue

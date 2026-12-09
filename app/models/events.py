@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 EventType = Literal[
     "estado_inicial", "movimiento_individual", "demo_inicio", "demo_movimiento",
@@ -13,6 +13,7 @@ EventType = Literal[
 
 
 class VehicleEvent(BaseModel):
+    _exhibition_reservation: int | None = PrivateAttr(default=None)
     tipo: EventType
     id_vehiculo: int
     id_comando: int | None = None

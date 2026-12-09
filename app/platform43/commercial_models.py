@@ -147,6 +147,7 @@ class PublicUnitView(BaseModel):
     id: int
     nombre: str
     disponible: bool
+    fisico: bool = False
 
 
 class PublicModelView(BaseModel):
@@ -163,7 +164,7 @@ class ReservationUnitView(BaseModel):
     id_vehiculo: int
     id_modelo: int
     nombre: str
-    fisico: Literal[False]
+    fisico: bool
     modelo: str
     version: int
 

@@ -29,6 +29,8 @@ class CoordinatedVehiculoService:
             continuous = self.runtime.continuous
             barrier = kwargs.pop("control_barrier", None)
             platform_policy = kwargs.pop("platform_policy", None)
+            duration_ms = kwargs.pop("duration_ms", None)
+            reservation = kwargs.pop("reservation", None)
             movement = name == "ejecutar_movimiento"
             request = (args[0] if args else kwargs.get("data")) if movement else None
             request_id = getattr(request, "id_solicitud", None)
@@ -54,9 +56,9 @@ class CoordinatedVehiculoService:
                     operation_id = request_id or uuid4()
                     if ticket is not None:
                         continuous.dispatch_pulse(id_vehiculo, ticket, result.estado.codigo,
-                                                  name=result.estado.comando, operation=operation_id)
+                                                  duration_ms, name=result.estado.comando, operation=operation_id)
                     self.runtime.publish_movement(id_vehiculo, result.estado, result.historial.id_historial,
-                                                  operation_id, result.historial.fecha_hora)
+                                                  operation_id, result.historial.fecha_hora, reservation=reservation)
                     result = result.model_copy(update={"id_operacion": str(operation_id)})
                 return result
         return mutate
@@ -71,26 +73,29 @@ class AppRuntime:
         self.demos = DemoExecutionManager(self.coordinator, self.data, self.connections, continuous=self.continuous)
         self.control_tasks = set()
 
-    def publish_movement(self, vehicle_id, state, history_id, operation_id, timestamp=None):
+    def publish_movement(self, vehicle_id, state, history_id, operation_id, timestamp=None, *, reservation=None):
         try:
             event = state_event("movimiento_individual", vehicle_id, state.model_dump(),
                                 id_operacion=operation_id, id_historial=history_id)
             event.fecha_hora = timestamp or event.fecha_hora
-            self.connections.publish_threadsafe(type(event).model_validate(event.model_dump()))
+            event = type(event).model_validate(event.model_dump())
+            event._exhibition_reservation = reservation
+            self.connections.publish_threadsafe(event)
         except Exception:
             pass  # El commit ya se confirmó, independientemente del monitor.
 
-    def record_transition(self, vehicle_id, code, names, operation_id, validate):
+    def record_transition(self, vehicle_id, code, names, operation_id, validate, *, source=None, reservation=None):
         measurements = {}
         with self.coordinator.lock_for(vehicle_id):
             validate()
             timing_token = transition_timing.set(measurements)
             try:
-                state, history_id = self.data.ejecutar_transicion(vehicle_id, code, names, validate)
+                origin = {"origen": "NODE01-" + source.upper()} if source else {}
+                state, history_id = self.data.ejecutar_transicion(vehicle_id, code, names, validate, **origin)
             finally:
                 transition_timing.reset(timing_token)
             started = perf_counter()
-            self.publish_movement(vehicle_id, state, history_id, operation_id)
+            self.publish_movement(vehicle_id, state, history_id, operation_id, reservation=reservation)
             measurements["publicacion_wss"] = round((perf_counter() - started) * 1000)
         return history_id, measurements
 

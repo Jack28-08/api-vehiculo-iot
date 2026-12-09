@@ -9,7 +9,8 @@ from fastapi.responses import JSONResponse
 
 from app.database.connection import DatabaseUnavailableError
 from app.errors import ApplicationError
-from app.platform43 import access as access43, auth as auth43, commercial_routes, operations
+from app.platform43 import access as access43, auth as auth43, commercial_routes, modalities, operations, voice
+from app.platform43.origins import browser_origins
 from app.evaluation import router as evaluation_router
 from app.routes.continuous import router as continuous_router
 from app.routes.health import router as health_router
@@ -55,12 +56,9 @@ class PlatformCors:
 
 app.add_middleware(
     PlatformCors,
-    allow_origins=[
-        "https://jack28-08.github.io",
-        "http://localhost:5500",
-    ],
+    allow_origins=browser_origins(),
     allow_credentials=False,
-    allow_headers=["X-API-Key", "Content-Type", "Accept", "Authorization", "X-IoT-Barrier"],
+    allow_headers=["X-API-Key", "Content-Type", "Accept", "Authorization", "X-IoT-Barrier", access43.SOURCE_HEADER],
 )
 
 app.include_router(health_router)
@@ -73,6 +71,8 @@ app.include_router(auth43.router)
 app.include_router(access43.router)
 app.include_router(commercial_routes.router)
 app.include_router(operations.router)
+app.include_router(modalities.router)
+app.include_router(voice.router)
 
 
 @app.exception_handler(ApplicationError)

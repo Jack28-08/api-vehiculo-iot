@@ -287,9 +287,15 @@ class VehiculoController:
                              barrier: ControlBarrier = None, request: Request = None):
         scope = request_scope(request)
         if scope is not None:
+            source = getattr(request.state, "physical_source", None)
+            if source:
+                role = "INVITADO" if scope.guest else "COMPRADOR"
+                payload = payload.model_copy(update={"origen": f"NODE01-{source[0].upper()}-{role}"})
             policy = command_policy(scope, payload.id_comando)
             policy()
-            return service.ejecutar_movimiento(id_vehiculo, payload, control_barrier=barrier, platform_policy=policy)
+            reservation = {"reservation": scope.reservation_id} if source and scope.guest else {}
+            return service.ejecutar_movimiento(id_vehiculo, payload, control_barrier=barrier, platform_policy=policy,
+                                                **reservation)
         if barrier is None:
             return service.ejecutar_movimiento(id_vehiculo, payload)
         return service.ejecutar_movimiento(id_vehiculo, payload, control_barrier=barrier)

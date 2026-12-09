@@ -32,6 +32,8 @@ class WebSocketController:
                 guard = partial(validate_scope, scope)
                 websocket.scope["iot43_sender_guard"] = guard
                 websocket.scope["iot43_guest"] = scope.guest
+                if scope.guest and scope.fisico:
+                    websocket.scope["iot43_exhibition"] = scope.reservation_id
                 websocket.scope["iot43_history_policy"] = partial(visible_since_assignment, scope)
         except ApplicationError:
             await websocket.close(code=4403)
@@ -43,6 +45,9 @@ class WebSocketController:
             await websocket.accept()
         else:
             await websocket.accept(subprotocol="node01")
+        monitor_identity = scope.control_identity() if guard and scope.fisico and runtime.continuous.modalities else None
+        if monitor_identity:
+            runtime.continuous.monitor_link(monitor_identity, True)
         client = None
         registration = asyncio.create_task(asyncio.to_thread(runtime.subscribe, websocket, id_vehiculo))
         try:
@@ -79,6 +84,8 @@ class WebSocketController:
             except Exception:
                 pass
         finally:
+            if monitor_identity:
+                runtime.continuous.monitor_link(monitor_identity, False)
             if client is not None:
                 await runtime.connections.disconnect(client)
 

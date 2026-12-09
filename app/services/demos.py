@@ -62,6 +62,8 @@ class DemoExecutionManager:
         if self._closing or self._loop is None:
             raise ApplicationError(503, "El ejecutor de DEMO no está disponible.", "demo_unavailable")
         continuous = self._continuous
+        if continuous is not None:
+            continuous.require_continuous_protocol(id_vehiculo)
         ticket = continuous.pulse_ticket(id_vehiculo, barrier) if continuous is not None else None
         self.coordinator.ensure_available(id_vehiculo)
         with self.coordinator.lock_for(id_vehiculo):

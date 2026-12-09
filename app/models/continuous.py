@@ -31,6 +31,7 @@ class Capability(BaseModel):
     barrera: UUID | None
     ttl_ms: int
     renovar_ms: int
+    solo_pulsos: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ControlGrant(Gesture):
@@ -63,6 +64,7 @@ class DeviceHeartbeat(BaseModel):
     tipo: Literal["latido"]
     reto: Annotated[int, Field(strict=True, ge=1, le=2**32 - 1)]
     acuse: OutputAck | None = None
+    evaluacion: Literal["desarmada", "armada", "lista"] | None = None
 
 
 class DeviceSnapshot(BaseModel):

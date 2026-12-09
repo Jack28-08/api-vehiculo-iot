@@ -12,6 +12,7 @@ from app.routes.vehiculos import IdRuta
 from app.runtime import runtime
 from app.security import require_operator
 from app.services.continuous import DEVICE_TIMEOUT
+from app.platform43 import auth
 from app.platform43.access import check_vector
 
 
@@ -73,13 +74,21 @@ async def device(websocket: WebSocket, id_vehiculo: IdRuta):
             if not text or not text.isascii() or len(text) > MAX_HEARTBEAT_BYTES:
                 raise ValueError("Latido inválido.")
             heartbeat = DeviceHeartbeat.model_validate_json(text)
-            snapshot = broker.heartbeat(connection, heartbeat.reto)
+            if heartbeat.evaluacion is not None and (heartbeat.acuse is not None or not auth.platform_enabled()):
+                raise ValueError("Latido supervisado incompatible.")
+            snapshot = broker.heartbeat(connection, heartbeat.reto, evaluation=heartbeat.evaluacion)
             # El dispositivo solicita una consigna por latido. No hay cola de órdenes para reintentar.
-            await asyncio.wait_for(websocket.send_json(snapshot.model_dump(mode="json")), SEND_TIMEOUT_SECONDS)
+            frame = snapshot.model_dump(mode="json")
+            if heartbeat.evaluacion is not None:
+                frame["supervisada"] = True
+            await asyncio.wait_for(websocket.send_json(frame), SEND_TIMEOUT_SECONDS)
             if heartbeat.acuse is not None:
                 report = broker.report(connection, heartbeat.acuse)
                 if report is not None:
-                    runtime.connections.publish_threadsafe(state_event("salida_dispositivo", id_vehiculo, None, **report))
+                    reservation = report.pop("reservation", None)
+                    event = state_event("salida_dispositivo", id_vehiculo, None, **report)
+                    event._exhibition_reservation = reservation
+                    runtime.connections.publish_threadsafe(event)
     except (ValidationError, ValueError):
         close_code = 1008
     except TimeoutError:

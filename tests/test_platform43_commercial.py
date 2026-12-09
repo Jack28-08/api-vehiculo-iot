@@ -41,11 +41,12 @@ def consume(cursor, script):
             break
 
 
-async def call_http(method, url, payload=None, token=None):
+async def call_http(method, url, payload=None, token=None, *, extra_headers=()):
     target = urlsplit(url)
     headers = [(b"content-type", b"application/json"), (b"origin", ORIGIN)]
     if token:
         headers.append((b"authorization", ("Bearer " + token).encode()))
+    headers.extend(extra_headers)
     request = dict(type="http", asgi={"version": "3.0"}, http_version="1.1", method=method,
                    scheme="http", path=target.path, raw_path=target.path.encode(),
                    query_string=target.query.encode(), root_path="", headers=headers,

@@ -9,6 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from app.database.connection import MySQLConnectionManager
 from app.errors import ApplicationError
 from app.repositories.vehiculos import VehiculoRepository
+from app.runtime import runtime
 from app.services.continuous import VEHICLE_ID as DEVICE_VEHICLE_ID
 
 
@@ -147,14 +148,18 @@ def _fence(db, unit):
 
     if unit["id_vehiculo"] is not None:
         revoke_vehicle(unit["id_vehiculo"])
+    end_reservations(db, unit["id"])
+
+
+def end_reservations(db, unit_id):
     store.write(db, """
         UPDATE iot43_sesiones s JOIN iot43_reservas r ON r.id=s.id_reserva
         SET s.revoked_at=UTC_TIMESTAMP(6) WHERE r.id_unidad=%s AND s.revoked_at IS NULL
-    """, (unit["id"],))
+    """, (unit_id,))
     store.write(db, """
         UPDATE iot43_reservas SET ended_at=UTC_TIMESTAMP(6)
         WHERE id_unidad=%s AND ended_at IS NULL
-    """, (unit["id"],))
+    """, (unit_id,))
 
 
 def save_model(db, payload, model_id=None):
@@ -339,6 +344,13 @@ def public_catalog(db):
         """, (DEVICE_VEHICLE_ID, allowed, item["id"]))
         for unit in item["unidades"]:
             unit["disponible"] = bool(unit["disponible"])
+        if allowed and runtime.continuous.modalities:
+            show = store.optional(db, """SELECT u.id,u.version FROM iot43_unidades u JOIN vehiculos v
+                ON v.id_vehiculo=u.id_vehiculo WHERE u.id_modelo=%s AND u.id_vehiculo=%s
+                AND u.estado='vendida' AND u.fisico=1 AND v.activo=1""", (item["id"], DEVICE_VEHICLE_ID))
+            if show and runtime.continuous.exhibition_time(show["id"], show["version"]):
+                item["unidades"].append({"id": show["id"], "nombre": "Montacargas supervisado",
+                                         "disponible": True, "fisico": True})
     return result
 
 
@@ -346,9 +358,14 @@ def reserve(db, unit_id):
     from app.platform43.auth import issue_session
 
     unit = store.unit(db, unit_id, lock=True)
-    if (unit["estado"] != "exhibicion" or unit["fisico"] or unit["id_cliente"] is not None
-            or unit["id_vehiculo"] in (None, DEVICE_VEHICLE_ID) or not unit["modelo_activo"] or not unit["modelo_publicado"]
-            or not any(c["invitado"] for c in store.capabilities(db, unit["id_modelo"]))):
+    physical = bool(unit["fisico"]) and unit["id_vehiculo"] == DEVICE_VEHICLE_ID
+    show_seconds = runtime.continuous.exhibition_time(unit_id, unit["version"]) if physical else 0
+    virtual = (unit["estado"] == "exhibicion" and not unit["fisico"] and unit["id_cliente"] is None
+               and unit["id_vehiculo"] not in (None, DEVICE_VEHICLE_ID))
+    if (not (virtual or (physical and unit["estado"] == "vendida" and show_seconds))
+            or not unit["modelo_activo"] or not unit["modelo_publicado"]
+            or not any(c["control"] and c["invitado"] and (not physical or c["codigo"] in {1,2,3,4,5,7,8})
+                       for c in store.capabilities(db, unit["id_modelo"]))):
         _missing("Unidad de exhibición")
     vehicle = store.legacy.obtener_vehiculo(db, unit["id_vehiculo"])
     if vehicle is None or not vehicle["activo"]:
@@ -360,13 +377,20 @@ def reserve(db, unit_id):
     if expired is not None:
         if not expired["vencida"]:
             _conflict("La unidad tiene una reserva vigente.")
+        if physical:
+            _conflict("El propietario debe abrir otra exhibición.")
         _fence(db, unit)
-    expires = datetime.now(timezone.utc) + timedelta(seconds=commercial_settings().guest_seconds)
+    seconds = commercial_settings().guest_seconds
+    seconds = min(show_seconds, seconds) if physical else seconds
+    expires = datetime.now(timezone.utc) + timedelta(seconds=seconds)
     reservation = store.write(db, "INSERT INTO iot43_reservas (id_unidad,expires_at) VALUES (%s,%s)",
                               (unit_id, expires.replace(tzinfo=None)))
     token, expiry = issue_session(db, id_reserva=reservation, expires_at=expires)
+    if physical:
+        runtime.continuous.bind_reservation(unit_id, unit["version"], reservation, seconds)
     return {"token": token, "expires_at": expiry, "id_reserva": reservation,
-            "unidad": {"fisico": False, **{k: unit[k] for k in ("id", "id_vehiculo", "id_modelo", "nombre", "modelo", "version")}}}
+            "unidad": {"fisico": physical, **{k: unit[k] for k in ("id", "id_vehiculo", "id_modelo", "modelo", "version")},
+                       "nombre": "Montacargas supervisado" if physical else unit["nombre"]}}
 
 
 def reservations(db):

@@ -6,6 +6,7 @@ import os
 from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
 from uuid import uuid4
+from pydantic import SecretStr
 
 from app.main import app
 from app.models.vehiculos import ComandoCrear, VehiculoCrear
@@ -13,6 +14,7 @@ from app.platform43 import auth, commercial, commercial_routes
 from app.routes.vehiculos import get_service
 from app.runtime import CoordinatedVehiculoService, runtime
 from app.services.demo_data import DemoDataService
+from app.services.continuous import DeviceSettings
 from tests.test_platform43_commercial import LabManager, ORIGIN, call_http
 
 
@@ -41,15 +43,54 @@ class GateTests(IsolatedAsyncioTestCase):
             self.assertEqual(await outgoing.get(), {"type": "websocket.close", "code": 4403, "reason": ""})
             await task
 
+    async def test_evaluation_wire_requires_serial_ready_and_disconnects_on_stop(self):
+        key = uuid4().hex
+        self.addAsyncCleanup(runtime.shutdown)
+        with patch.object(auth, "platform_enabled", return_value=True), patch.object(
+            runtime.continuous, "_settings",
+            DeviceSettings(enabled=True, modalities=True, evaluation_protocol=True, device_token=SecretStr(key)),
+        ):
+            task, incoming, outgoing = await monitor(1, device_key=key)
+            self.assertEqual((await asyncio.wait_for(outgoing.get(), 2))["type"], "websocket.accept")
 
-async def monitor(vehicle_id, ticket=None):
-    path = f"/ws/vehiculos/{vehicle_id}"
+            async def heartbeat(challenge, state):
+                await incoming.put({"type": "websocket.receive",
+                                    "text": json.dumps({"tipo": "latido", "reto": challenge, "evaluacion": state})})
+                return await asyncio.wait_for(outgoing.get(), 2)
+
+            first = json.loads((await heartbeat(1, "desarmada"))["text"])
+            self.assertEqual(len(first), 9)
+            self.assertTrue(first["supervisada"])
+            self.assertEqual(first["vigencia_ms"], 0)
+            self.assertFalse(runtime.continuous.capability(1).disponible)
+            await heartbeat(2, "lista")
+            capability = runtime.continuous.capability(1)
+            self.assertTrue(capability.disponible)
+            self.assertTrue(capability.solo_pulsos)
+            with self.assertRaises(Exception) as disallowed:
+                runtime.continuous.require_continuous_protocol(1)
+            self.assertEqual(disallowed.exception.status_code, 409)
+            with self.assertRaises(Exception):
+                runtime.continuous.validate_pulse_code(6, "DEMO")
+            self.assertTrue(runtime.continuous.dispatch_pulse(1, str(capability.barrera), 2, 300))
+            running = json.loads((await heartbeat(3, "lista"))["text"])
+            self.assertEqual(running["codigo"], 2)
+            self.assertLessEqual(running["vigencia_ms"], 300)
+            runtime.continuous.stop(1)
+            self.assertEqual((await heartbeat(4, "armada"))["code"], 1008)
+            await task
+
+
+async def monitor(vehicle_id, ticket=None, *, device_key=None):
+    path = f"/ws/vehiculos/{vehicle_id}" if device_key is None else f"/ws/dispositivos/{vehicle_id}"
     incoming, outgoing = asyncio.Queue(), asyncio.Queue()
     incoming.put_nowait({"type": "websocket.connect"})
     scope = {"type":"websocket", "asgi":{"version":"3.0"}, "http_version":"1.1",
              "scheme":"ws", "path":path, "raw_path":path.encode(), "root_path":"",
              "query_string":b"", "headers":[(b"origin", ORIGIN)], "client":("127.0.0.1", 42000),
              "server":("127.0.0.1", 8000), "subprotocols":["node01", "ticket." + ticket] if ticket else []}
+    if device_key is not None:
+        scope["headers"].append((b"authorization", ("Bearer " + device_key).encode()))
     task = asyncio.create_task(app(scope, incoming.get, outgoing.put))
     return task, incoming, outgoing
 
@@ -174,6 +215,138 @@ class EndToEnd43Tests(IsolatedAsyncioTestCase):
             auth.execute(connection,"UPDATE iot43_reservas SET expires_at=UTC_TIMESTAMP(6) WHERE id=%s",
                          (reservation["id_reserva"],))
         await self.result(401,"POST",prefix+"/movimientos",{"id_comando":command,"origen":"LAB"},guest)
+
+    async def test_physical_guest_and_voice_through_disposable_rest_and_two_websockets(self):
+        key = uuid4().hex
+        policy = patch.object(runtime.continuous, "_settings", DeviceSettings(
+            enabled=True, modalities=True, simulation_only=True, device_token=SecretStr(key)))
+        policy.start()
+        self.addCleanup(policy.stop)
+        device, to_device, from_device = await monitor(1, device_key=key)
+        self.addAsyncCleanup(self._close, device, to_device)
+        self.assertEqual((await asyncio.wait_for(from_device.get(), 4))["type"], "websocket.accept")
+        device_frames = asyncio.Queue()
+
+        async def simulate():
+            current, ack = 0, None
+            while True:
+                current += 1
+                message = {"tipo": "latido", "reto": current}
+                if ack:
+                    message["acuse"] = ack
+                await to_device.put({"type": "websocket.receive", "text": json.dumps(message)})
+                frame = json.loads((await asyncio.wait_for(from_device.get(), 3))["text"])
+                await device_frames.put(frame)
+                self.assertEqual(frame["reto"], current)
+                mask = 1 << (frame["codigo"] - 1) if frame["codigo"] else 0
+                ack = {"secuencia": frame["secuencia"], "estado": "aplicado" if mask else "liberado",
+                       "mascara": mask, "simulado": True}
+                await asyncio.sleep(.06)
+
+        pump = asyncio.create_task(simulate())
+
+        async def finish_pump():
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+
+        self.addAsyncCleanup(finish_pump)
+
+        async def frame_for(code):
+            async with asyncio.timeout(4):
+                while (frame := await device_frames.get())["codigo"] != code:
+                    pass
+                return frame
+
+        def headers(source, barrier=False):
+            values = [(b"x-iot-source", source["permiso"].encode())]
+            if barrier:
+                values.append((b"x-iot-barrier", source["barrera"].encode()))
+            return values
+
+        async def request(expected, verb, endpoint, body=None, user=None, extra=()):
+            status, result = await call_http(verb, endpoint, body, user, extra_headers=extra)
+            self.assertEqual(status, expected, f"{verb} {endpoint}: {result}")
+            return result
+
+        async def observe(session):
+            ticket = await request(201, "POST", "/plataforma/tickets", {"id_vehiculo": 1}, session)
+            task, incoming, outgoing = await monitor(1, ticket["ticket"])
+            self.addAsyncCleanup(self._close, task, incoming)
+            self.assertEqual((await asyncio.wait_for(outgoing.get(), 4))["type"], "websocket.accept")
+            first = json.loads((await asyncio.wait_for(outgoing.get(), 4))["text"])
+            self.assertEqual(first["tipo"], "estado_inicial")
+            return task, incoming, outgoing
+
+        await frame_for(0)
+        owner_id, owner = await self.account("propietario")
+        _, other = await self.account("ajeno")
+        with self.manager.transaction() as db:
+            unit = auth.one(db, "SELECT id,version FROM iot43_unidades WHERE id_vehiculo=1")
+        if unit is None:
+            model = await request(201, "POST", "/plataforma/admin/modelos",
+                                  {"sku": "BANCO-" + self.suffix, "nombre": "Banco simulado", "publicado": True,
+                                   "capacidades": [{"codigo": 2, "control": True, "invitado": True}]}, self.admin)
+            unit = await request(201, "POST", "/plataforma/admin/unidades",
+                                 {"id_modelo": model["id"], "id_vehiculo": 1, "serie": "QA-" + self.suffix,
+                                  "nombre": "Unidad física de prueba", "estado": "inventario", "fisico": True}, self.admin)
+        await request(200, "POST", f"/plataforma/admin/unidades/{unit['id']}/asignacion",
+                      {"id_cliente": owner_id, "version": unit["version"]}, self.admin)
+        # A neutral simulated heartbeat is still required after changing ownership.
+        await frame_for(0)
+        source_path = "/plataforma/modos/1/fuente"
+        voice_path = "/plataforma/modos/voz/1"
+        showcase = f"/plataforma/modos/exhibicion/{unit['id']}"
+        reserve = {"id_unidad": unit["id"]}
+        await request(404, "POST", "/plataforma/reservas", reserve)
+        await request(404, "POST", showcase, {"habilitada": True}, other)
+        await request(503, "POST", source_path, {"fuente": "voice", "confirmado": True}, owner)
+        await observe(owner)
+        voice = await request(201, "POST", source_path, {"fuente": "voice", "confirmado": True}, owner)
+        phrase = {"texto": "avanza por 350 ms"}
+        proposal = await request(201, "POST", voice_path + "/propuestas", phrase, owner, headers(voice))
+        self.assertEqual(proposal["duracion_ms"], 350)
+        confirmation = {"propuesta": proposal["propuesta"], "confirmado": True}
+        await request(200, "POST", voice_path + "/confirmar", confirmation, owner, headers(voice))
+        self.assertLessEqual((await frame_for(2))["vigencia_ms"], 350)
+        await request(409, "POST", voice_path + "/confirmar", confirmation, owner, headers(voice))
+        await request(200, "POST", "/vehiculos/1/detener", None, owner)
+        await frame_for(0)
+        await request(409, "POST", voice_path + "/propuestas", phrase, owner, headers(voice))
+
+        await request(200, "POST", showcase, {"habilitada": True}, owner)
+        result = await request(201, "POST", "/plataforma/reservas", reserve)
+        self.assertTrue(result["unidad"]["fisico"])
+        self.assertEqual(result["unidad"]["id_vehiculo"], 1)
+        guest = result["token"]
+        guest_task, guest_in, guest_out = await observe(guest)
+        await request(404, "POST", "/plataforma/reservas", reserve)
+        await request(409, "POST", source_path, {"fuente": "manual", "confirmado": True}, owner)
+        await request(403, "POST", source_path, {"fuente": "voice", "confirmado": True}, guest)
+        await request(403, "GET", "/vehiculos/3/comandos", None, guest)
+        commands = await request(200, "GET", "/vehiculos/1/comandos", None, guest)
+        command = next(c for c in commands if c["codigo"] == 2)
+        source = await request(201, "POST", source_path, {"fuente": "manual", "confirmado": True}, guest)
+        await asyncio.sleep(source["espera_ms"] / 1000 + .025)
+        await request(200, "POST", source_path + "/renovar", None, guest, headers(source))
+        action = {"id_comando": command["id_comando"], "origen": "SOLICITUD-PRUEBA", "id_solicitud": str(uuid4())}
+        answer = await request(200, "POST", "/vehiculos/1/movimientos", action, guest, headers(source, True))
+        self.assertEqual(answer["origen"], "NODE01-MANUAL-INVITADO")
+        await frame_for(2)
+        async with asyncio.timeout(4):
+            while True:
+                event = json.loads((await guest_out.get())["text"])
+                if event["tipo"] == "salida_dispositivo" and event["estado_salida"] == "aplicado":
+                    break
+        self.assertTrue(event["simulado"])
+        self.assertEqual(event["id_operacion"], answer["id_operacion"])
+        self.assertEqual(await request(200, "GET", "/vehiculos/1/historial", None, guest), [])
+
+        await self._close(guest_task, guest_in)
+        await frame_for(0)
+        await request(503, "POST", source_path + "/renovar", None, guest, headers(source))
+        await request(200, "POST", f"/plataforma/admin/reservas/{result['id_reserva']}/revocar", None, self.admin)
+        await request(401, "POST", "/vehiculos/1/movimientos", action, guest, headers(source, True))
+        self.assertEqual((await frame_for(0))["vigencia_ms"], 0)
 
     @staticmethod
     async def _close(task, incoming):
