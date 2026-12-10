@@ -122,6 +122,16 @@ class SourceTests(unittest.TestCase):
 
 
 class VoiceTests(unittest.TestCase):
+    def test_gemini_receives_audio_only_mp4_as_m4a(self):
+        payload = '{"transcripcion":"avanza","intencion":"avanzar","solicitada_ms":null}'
+        reply = {"candidates": [{"content": {"parts": [{"text": payload}]}}]}
+        with patch.object(voice_provider, "_json", return_value=reply) as vendor:
+            transcript, intent = voice_provider._gemini(b"isolated audio", "audio/mp4", "fixture")
+        self.assertEqual(transcript, "avanza")
+        self.assertEqual(intent.intencion, "avanzar")
+        inline = vendor.call_args.args[1]["contents"][0]["parts"][1]["inlineData"]
+        self.assertEqual(inline["mimeType"], "audio/m4a")
+
     def test_spanish_commands_and_bounded_duration(self):
         cases = [
             ("Por favor, avanza a la derecha durante medio segundo", "avance_derecha", 500),

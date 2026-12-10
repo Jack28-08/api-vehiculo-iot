@@ -82,10 +82,12 @@ def _gemini(audio, mime, key):
     model = os.getenv("NODE01_GEMINI_MODEL", GEMINI_MODEL)
     if not re.fullmatch(r"gemini-[a-z0-9.-]+", model):
         raise ValueError("invalid configured model")
+    # MediaRecorder can emit an audio-only MP4 container. Gemini's audio MIME for it is M4A.
+    audio_mime = "audio/m4a" if mime == "audio/mp4" else mime
     result = _json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", {
         "systemInstruction": {"parts": [{"text": PROMPT}]},
         "contents": [{"parts": [{"text": "Transcribe y clasifica este audio en español."},
-                                 {"inlineData": {"mimeType": mime, "data": base64.b64encode(audio).decode()}}]}],
+                                 {"inlineData": {"mimeType": audio_mime, "data": base64.b64encode(audio).decode()}}]}],
         "generationConfig": {"temperature": 0, "maxOutputTokens": 768,
                              "responseMimeType": "application/json", "responseJsonSchema": AudioIntent.model_json_schema()},
     }, {"x-goog-api-key": key})
