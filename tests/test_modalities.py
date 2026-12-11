@@ -150,6 +150,17 @@ class VoiceTests(unittest.TestCase):
                 self.assertTrue(item.valido)
                 self.assertEqual((item.intencion, item.duracion_ms), (intention, ms))
 
+    def test_redmi_reverse_preserves_requested_time_and_never_chains_another_order(self):
+        for requested in (50, 300, 899, 900, 901, 2000):
+            with self.subTest(requested=requested):
+                result = analyze(f"Retrocede durante {requested} ms")
+                self.assertTrue(result.valido)
+                self.assertEqual(result.intencion, "retroceder")
+                self.assertEqual(result.solicitada_ms, requested)
+                self.assertEqual(result.duracion_ms, min(900, requested))
+        for phrase in ("retrocede y sube la grúa", "retrocede 49 ms", "retrocede y después detente"):
+            self.assertFalse(analyze(phrase).valido)
+
     def test_ambiguous_sequences_negations_too_short_and_missing_units_fail_closed(self):
         for phrase in ["no avances", "avance y gira", "avanza 50", "retrocede 0 ms", "avanza por -200 ms",
                        "sube y baja la grúa", "haz la demo", "gira hacia un lado", "cambia velocidad por un segundo",
